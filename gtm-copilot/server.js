@@ -19,17 +19,8 @@ const app = express();
 app.use(express.json({ limit: '5mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Password-protect the API when APP_PASSWORD is set (required for public deployments,
-// otherwise anyone with the URL could spend your Gemini quota and edit your data).
-app.use('/api', (req, res, next) => {
-  const pw = process.env.APP_PASSWORD;
-  if (!pw) return next();
-  const [, b64 = ''] = (req.headers.authorization || '').split(' ');
-  const [user, ...rest] = Buffer.from(b64, 'base64').toString().split(':');
-  const userOk = !process.env.APP_USER || user === process.env.APP_USER;
-  if (userOk && rest.join(':') === pw) return next();
-  res.set('WWW-Authenticate', 'Basic realm="GTM Copilot"').status(401).json({ error: 'Password required' });
-});
+// Password gate removed so portfolio reviewers can open the app without a login.
+// To turn it back on, restore this middleware (see git history) and set APP_PASSWORD.
 
 // Make sure tables exist before the first query (works for both a long-running server and serverless).
 let dbReady = null;
