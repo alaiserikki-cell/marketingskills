@@ -586,14 +586,18 @@ function renderKpis() {
   $('#kpis').innerHTML = cards.map(([l, v, suf, tab]) => `<button class="kpi" data-tab="${tab}"><span class="k-label">${l}</span><span class="k-value">${v}<small>${suf}</small></span></button>`).join('');
 }
 
+function renderStatus() {
+  const s = state.status || {};
+  $('#status').innerHTML = `${state.refreshing ? '<span class="pill">Refreshing…</span>' : ''}<span class="pill ${s.gemini ? 'ok' : 'no'}">Gemini</span><span class="pill ${s.youtube ? 'ok' : 'no'}">YouTube</span><span class="pill ${s.storage === 'neon' ? 'ok' : 'no'}">${s.storage === 'neon' ? 'Neon' : 'Local storage'}</span>`;
+}
+
 function render() {
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   const [title, sub] = PAGES[state.tab] || ['', ''];
   $('#pageTitle').textContent = state.project ? title : 'Welcome';
   $('#pageSub').textContent = state.project ? `${state.project.name} · ${sub}` : 'Create a project to begin';
   document.title = `${title} · GTM Copilot`;
-  const s = state.status;
-  $('#status').innerHTML = `<span class="pill ${s.gemini ? 'ok' : 'no'}">Gemini</span><span class="pill ${s.youtube ? 'ok' : 'no'}">YouTube</span><span class="pill ${s.storage === 'neon' ? 'ok' : 'no'}">${s.storage === 'neon' ? 'Neon' : 'Local storage'}</span>`;
+  renderStatus();
   renderKpis();
   if (!state.project) {
     $('#main').innerHTML = `<div class="card"><h2>Start</h2><p class="hint">Create a project for any company, or load the Circle case (pre-filled with facts from the Mesa problem statement).</p>
@@ -604,22 +608,54 @@ function render() {
   if (state.tab === 'export') updateExportCount();
 }
 
-async function loadProjects() {
-  const list = await api('GET', '/api/projects');
+// ---------------- local cache: show the last data instantly, refresh in the background ----------------
+// IndexedDB, because a project's data (about 1.4 MB for Circle) is too big to trust to localStorage.
+const idb = {
+  db: null,
+  open() {
+    return (this.db ||= new Promise((ok, fail) => {
+      const r = indexedDB.open('gtm-copilot', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => ok(r.result);
+      r.onerror = () => fail(r.error);
+    }));
+  },
+  async get(k) {
+    try { const d = await this.open(); return await new Promise((ok) => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => ok(q.result); q.onerror = () => ok(undefined); }); } catch { return undefined; }
+  },
+  async set(k, v) {
+    try { const d = await this.open(); d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch {}
+  },
+};
+const signature = (p, recs) => `${p?.id}|${p?.name}|${p?.website}|${p?.description}|${recs.length}|${recs.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), '')}`;
+
+function fillProjectList(list) {
+  state.projectList = list;
   $('#projectSelect').innerHTML = list.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('') || '<option value="">No projects</option>';
   if (!state.projectId && list.length) state.projectId = Number(localStorage.getItem('gtm.pid')) || list[0].id;
   if (state.projectId && !list.some((p) => p.id === state.projectId)) state.projectId = list[0]?.id || null;
   if (state.projectId) $('#projectSelect').value = state.projectId;
 }
 
+// Apply a project's data; re-draw only if something changed (so a background refresh never wipes typing).
+function applyProject(d, { force = false } = {}) {
+  const changed = force || signature(d.project, d.records) !== signature(state.project, state.records || []);
+  state.project = d.project;
+  state.records = d.records;
+  if (changed) { state.sections = null; render(); }
+  else renderStatus();
+}
+
+async function loadProjects() {
+  fillProjectList(await api('GET', '/api/projects'));
+}
+
 async function loadProject() {
   if (!state.projectId) { state.project = null; return render(); }
   const d = await api('GET', `/api/projects/${state.projectId}`);
-  state.project = d.project;
-  state.records = d.records;
-  state.sections = null; // re-check what each tab has for the export panel
   try { localStorage.setItem('gtm.pid', state.projectId); } catch {}
-  render();
+  applyProject(d, { force: true });
+  idb.set('boot', { status: state.status, catalog: state.catalog, projects: state.projectList || [], current: d });
 }
 
 async function newProject() {
@@ -757,7 +793,31 @@ document.addEventListener('change', async (ev) => {
 });
 
 (async () => {
-  try { state.status = await api('GET', '/api/status'); state.catalog = await api('GET', '/api/growth/catalog'); } catch (e) { toast(e.message, true); }
-  await loadProjects();
-  await loadProject();
+  let pidPref = null;
+  try { pidPref = Number(localStorage.getItem('gtm.pid')) || null; } catch {}
+  // 1) Instant: last-seen data from this browser.
+  const cached = await idb.get('boot');
+  if (cached?.current) {
+    state.status = cached.status || {}; state.catalog = cached.catalog || state.catalog;
+    state.projectId = cached.current.project?.id || null;
+    fillProjectList(cached.projects || []);
+    state.refreshing = true;
+    applyProject(cached.current, { force: true });
+  } else {
+    $('#main').innerHTML = '<div class="card"><p class="meta">Loading Circle…</p></div>';
+  }
+  // 2) Fresh: one request for everything, then update only if it changed.
+  try {
+    const b = await api('GET', `/api/boot${pidPref ? `?pid=${pidPref}` : ''}`);
+    state.status = b.status; state.catalog = b.catalog;
+    if (b.current) state.projectId = b.current.project.id;
+    fillProjectList(b.projects);
+    state.refreshing = false;
+    if (b.current) applyProject(b.current, { force: !cached?.current });
+    else { state.project = null; render(); }
+    idb.set('boot', b);
+  } catch (e) {
+    state.refreshing = false; renderStatus();
+    toast(cached ? `Showing saved data. Could not refresh: ${e.message}` : e.message, true);
+  }
 })();

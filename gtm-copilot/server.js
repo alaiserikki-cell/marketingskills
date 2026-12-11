@@ -1,12 +1,13 @@
 import dotenv from 'dotenv';
 import express from 'express';
+import compression from 'compression';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 dotenv.config({ path: path.join(path.dirname(fileURLToPath(import.meta.url)), '.env') });
 import * as db from './lib/db.js';
 import * as M from './lib/modules.js';
 import { redditSearch, youtubeChannel, youtubeSearch } from './lib/sources.js';
-import { hasGemini, getModel } from './lib/gemini.js';
+import { hasGemini, getModel, currentModel } from './lib/gemini.js';
 import { listSkills } from './lib/skills.js';
 import { seedCircle } from './lib/seed.js';
 import * as G from './lib/growth.js';
@@ -16,6 +17,7 @@ import * as D from './lib/docs.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
+app.use(compression()); // project data is ~1.3 MB of text; gzip cuts it to a fraction
 app.use(express.json({ limit: '5mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -46,19 +48,47 @@ const h = (fn) => async (req, res) => {
 const pid = (req) => Number(req.params.id);
 
 // ---------- status ----------
-app.get('/api/status', h(async () => ({
-  gemini: hasGemini(),
-  model: hasGemini() ? await getModel() : null,
-  youtube: Boolean(process.env.YOUTUBE_API_KEY),
-  storage: db.storageMode(),
-  skills: listSkills().length,
-})));
+// Status never waits on Google: it reports the model once known and looks it up in the background.
+function statusNow() {
+  if (hasGemini()) getModel().catch(() => {});
+  return {
+    gemini: hasGemini(),
+    model: hasGemini() ? currentModel() || 'auto' : null,
+    youtube: Boolean(process.env.YOUTUBE_API_KEY),
+    storage: db.storageMode(),
+    skills: listSkills().length,
+  };
+}
+app.get('/api/status', h(() => statusNow()));
+
+// The project as the page needs it: older versions and raw research notes stay in the database.
+const SLIM_DROP = ['history', 'notes', 'queries'];
+async function projectPayload(id) {
+  const [project, records] = await Promise.all([db.getProject(id), db.listRecords(id)]);
+  return {
+    project,
+    records: records.map((r) => {
+      if (!SLIM_DROP.some((k) => k in (r.data || {}))) return r;
+      const data = { ...r.data };
+      SLIM_DROP.forEach((k) => delete data[k]);
+      return { ...r, data };
+    }),
+  };
+}
 
 // ---------- projects ----------
 app.get('/api/projects', h(() => db.listProjects()));
 app.post('/api/projects', h((req) => db.createProject(req.body)));
 app.post('/api/seed/circle', h(() => seedCircle()));
-app.get('/api/projects/:id', h(async (req) => ({ project: await db.getProject(pid(req)), records: await db.listRecords(pid(req)) })));
+app.get('/api/projects/:id', h((req) => projectPayload(pid(req))));
+
+// Everything the page needs to open, in one request: status, catalog, projects and the chosen project.
+app.get('/api/boot', h(async (req) => {
+  const [projects, catalog] = await Promise.all([db.listProjects(), Promise.resolve({ modules: G.growthCatalog(), modelInputs: G.MODEL_INPUTS, skills: G.skillCatalog() })]);
+  const want = Number(req.query.pid);
+  const id = projects.some((p) => p.id === want) ? want : projects[0]?.id;
+  return { status: statusNow(), catalog, projects, current: id ? await projectPayload(id) : null };
+}));
 app.put('/api/projects/:id', h((req) => db.updateProject(pid(req), req.body)));
 app.delete('/api/projects/:id', h((req) => db.deleteProject(pid(req))));
 

@@ -4,6 +4,7 @@
   "buildCommand": "",
   "installCommand": "npm install",
   "outputDirectory": "public",
+  "regions": ["sin1"],
   "functions": {
     "api/index.js": { "maxDuration": 300, "includeFiles": "{skills-bundle/**,lib/**}" }
   },

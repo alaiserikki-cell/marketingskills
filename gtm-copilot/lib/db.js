@@ -15,23 +15,26 @@ export function storageMode() {
 export async function initDb() {
   if (process.env.DATABASE_URL) {
     sql = neon(process.env.DATABASE_URL);
-    await sql`CREATE TABLE IF NOT EXISTS gtm_projects (
-      id SERIAL PRIMARY KEY,
-      name TEXT NOT NULL,
-      website TEXT DEFAULT '',
-      description TEXT DEFAULT '',
-      created_at TIMESTAMPTZ DEFAULT now()
-    )`;
-    await sql`CREATE TABLE IF NOT EXISTS gtm_records (
-      id SERIAL PRIMARY KEY,
-      project_id INT REFERENCES gtm_projects(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL,
-      key TEXT DEFAULT '',
-      data JSONB NOT NULL DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ DEFAULT now(),
-      updated_at TIMESTAMPTZ DEFAULT now()
-    )`;
-    await sql`CREATE INDEX IF NOT EXISTS gtm_records_project_kind ON gtm_records(project_id, kind)`;
+    // One HTTP round trip for all three statements (each separate call costs a full trip to the database).
+    await sql.transaction([
+      sql`CREATE TABLE IF NOT EXISTS gtm_projects (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        website TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        created_at TIMESTAMPTZ DEFAULT now()
+      )`,
+      sql`CREATE TABLE IF NOT EXISTS gtm_records (
+        id SERIAL PRIMARY KEY,
+        project_id INT REFERENCES gtm_projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        key TEXT DEFAULT '',
+        data JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ DEFAULT now(),
+        updated_at TIMESTAMPTZ DEFAULT now()
+      )`,
+      sql`CREATE INDEX IF NOT EXISTS gtm_records_project_kind ON gtm_records(project_id, kind)`,
+    ]);
   } else {
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
     if (!fs.existsSync(DATA_FILE)) writeStore({ seq: 1, projects: [], records: [] });

@@ -16,6 +16,9 @@ export function hasGemini() {
   return keys().length > 0;
 }
 
+// The model if already known, without a network call.
+export const currentModel = () => resolvedModel || process.env.GEMINI_MODEL?.trim() || null;
+
 // Pick a model: env override, else the newest stable "flash" model the key can use.
 export async function getModel() {
   if (resolvedModel) return resolvedModel;
